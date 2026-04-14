@@ -1,9 +1,13 @@
+import { existsSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import path from 'node:path'
 import { getDatabase, db_helpers } from './db'
-import { runOpenClaw } from './command'
+import { runHermes, runOpenClaw } from './command'
 import { callOpenClawGateway } from './openclaw-gateway'
 import { eventBus } from './event-bus'
 import { logger } from './logger'
 import { config } from './config'
+import { isHermesInstalled } from './hermes-sessions'
 import { syncTaskOutbound } from './github-sync-engine'
 
 /** Sync task to GitHub/GNAP and broadcast escalation if task failed */
@@ -32,6 +36,8 @@ interface DispatchableTask {
   agent_name: string
   agent_id: number
   agent_config: string | null
+  agent_runtime_type: string | null
+  agent_session_key: string | null
   ticket_prefix: string | null
   project_ticket_no: number | null
   project_id: number | null
@@ -183,6 +189,119 @@ function parseAgentResponse(stdout: string): AgentResponseParsed {
   }
 }
 
+export function parseHermesChatOutput(stdout: string): AgentResponseParsed {
+  const normalized = String(stdout || '').replace(/\r/g, '').trim()
+  if (!normalized) return { text: null, sessionId: null }
+
+  const sessionMatch = normalized.match(/(?:^|\n)session_id:\s*([^\s]+)\s*$/)
+  const sessionId = sessionMatch?.[1] || null
+  const withoutSession = sessionMatch
+    ? normalized.slice(0, sessionMatch.index).trimEnd()
+    : normalized
+
+  const lines = withoutSession
+    .split('\n')
+    .filter((line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return true
+      if (/^╭[─\s]*⚕\s*Hermes/.test(trimmed)) return false
+      if (/^┊\s/.test(trimmed)) return false
+      return true
+    })
+
+  const text = lines.join('\n').trim() || null
+  return { text, sessionId }
+}
+
+export function buildHermesDispatchSpec(params: {
+  agentName: string
+  prompt: string
+  resumeSession?: string | null
+  homeDir: string
+  hermesBin?: string | null
+  maxTurns?: number
+}): { hermesHome: string; command: string; args: string[] } {
+  const hermesHome = path.join(params.homeDir, '.hermes', 'profiles', params.agentName)
+  const command = (params.hermesBin || process.env.HERMES_BIN || path.join(params.homeDir, '.local', 'bin', 'hermes')).trim()
+  const args = [
+    'chat',
+    '-q', params.prompt,
+    '-Q',
+    '--source', 'tool',
+    '--max-turns', String(params.maxTurns ?? 90),
+  ]
+  if (params.resumeSession) {
+    args.push('--resume', params.resumeSession)
+  }
+  return { hermesHome, command, args }
+}
+
+export function resolveDispatchMode(params: {
+  runtimeType: string | null | undefined
+  defaultRuntime?: 'auto' | 'hermes' | 'openclaw' | string | null | undefined
+  gatewayAvailable: boolean
+  anthropicApiKeyAvailable: boolean
+  hermesInstalled: boolean
+  targetSession: string | null
+}): { mode: 'hermes' | 'direct_api' | 'target_session' | 'gateway'; reason?: string } {
+  const runtimeType = (params.runtimeType || '').trim().toLowerCase()
+  const defaultRuntime = String(params.defaultRuntime || 'auto').trim().toLowerCase()
+  if (runtimeType === 'hermes') {
+    if (!params.hermesInstalled) {
+      return { mode: 'hermes', reason: 'Hermes CLI is not installed or not runnable for runtime_type=hermes' }
+    }
+    return { mode: 'hermes' }
+  }
+  if (runtimeType === 'openclaw') {
+    return { mode: 'gateway' }
+  }
+  if (params.targetSession) {
+    return { mode: 'target_session' }
+  }
+  if (defaultRuntime === 'hermes' && params.hermesInstalled) {
+    return { mode: 'hermes' }
+  }
+  if (defaultRuntime === 'openclaw' && params.gatewayAvailable) {
+    return { mode: 'gateway' }
+  }
+  if (!params.gatewayAvailable && params.anthropicApiKeyAvailable) {
+    return { mode: 'direct_api' }
+  }
+  if (!params.gatewayAvailable && params.hermesInstalled) {
+    return { mode: 'hermes' }
+  }
+  return { mode: 'gateway' }
+}
+
+async function callHermesDirectly(
+  task: DispatchableTask,
+  prompt: string,
+  resumeSession?: string | null,
+): Promise<AgentResponseParsed> {
+  const spec = buildHermesDispatchSpec({
+    agentName: task.agent_name,
+    prompt,
+    resumeSession,
+    homeDir: config.homeDir,
+    hermesBin: process.env.HERMES_BIN || path.join(config.homeDir, '.local', 'bin', 'hermes'),
+    maxTurns: 90,
+  })
+
+  const hermesHome = existsSync(spec.hermesHome)
+    ? spec.hermesHome
+    : path.join(config.homeDir, '.hermes')
+
+  logger.info({ taskId: task.id, agent: task.agent_name, resumeSession, hermesHome }, 'Dispatching task via Hermes CLI')
+
+  const result = await runHermes(spec.args, {
+    timeoutMs: 125_000,
+    hermesHome,
+    cwd: hermesHome,
+  })
+
+  return parseHermesChatOutput(result.stdout)
+}
+
 // ---------------------------------------------------------------------------
 // Direct Claude API dispatch (gateway-free)
 // ---------------------------------------------------------------------------
@@ -191,9 +310,30 @@ function getAnthropicApiKey(): string | null {
   return (process.env.ANTHROPIC_API_KEY || '').trim() || null
 }
 
+function getDefaultDispatchRuntime(): 'auto' | 'hermes' | 'openclaw' {
+  try {
+    const db = getDatabase()
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'dispatch.default_runtime'").get() as { value: string } | undefined
+    const value = String(row?.value || '').trim().toLowerCase()
+    if (value === 'hermes' || value === 'openclaw') return value
+  } catch {
+    // ignore
+  }
+  return 'auto'
+}
+
 function isGatewayAvailable(): boolean {
-  // Gateway is available if OpenClaw is installed OR a gateway is registered in the DB
-  if (config.openclawHome) return true
+  // Gateway is available only when OpenClaw is actually installed/configured
+  // or a gateway is explicitly registered in the DB. Merely having a default
+  // ~/.openclaw path configured does not mean the binary exists.
+  const openclawBin = (config.openclawBin || 'openclaw').trim()
+  if (config.openclawConfigPath && existsSync(config.openclawConfigPath)) return true
+  try {
+    const result = spawnSync(openclawBin, ['--help'], { stdio: 'pipe', timeout: 3000 })
+    if (result.status === 0) return true
+  } catch {
+    // binary missing or not runnable
+  }
   try {
     const db = getDatabase()
     const row = db.prepare('SELECT COUNT(*) as c FROM gateways').get() as { c: number } | undefined
@@ -445,18 +585,28 @@ export async function runAegisReviews(): Promise<{ ok: boolean; message: string 
     try {
       const prompt = buildReviewPrompt(task)
       let agentResponse: AgentResponseParsed
+      const gatewayAvailable = isGatewayAvailable()
+      const anthropicApiKey = getAnthropicApiKey()
+      const hermesInstalled = isHermesInstalled()
+      const reviewTask: DispatchableTask = {
+        id: task.id, title: task.title, description: task.description,
+        status: 'quality_review', priority: 'high', assigned_to: 'aegis',
+        workspace_id: task.workspace_id, agent_name: 'aegis', agent_id: 0,
+        agent_config: null, agent_runtime_type: hermesInstalled ? 'hermes' : null, agent_session_key: null,
+        ticket_prefix: task.ticket_prefix,
+        project_ticket_no: task.project_ticket_no, project_id: null,
+      }
 
-      if (!isGatewayAvailable() && getAnthropicApiKey()) {
+      if (!gatewayAvailable && anthropicApiKey) {
         // Direct Claude API review — no gateway needed
-        const reviewTask: DispatchableTask = {
-          id: task.id, title: task.title, description: task.description,
-          status: 'quality_review', priority: 'high', assigned_to: 'aegis',
-          workspace_id: task.workspace_id, agent_name: 'aegis', agent_id: 0,
-          agent_config: null, ticket_prefix: task.ticket_prefix,
-          project_ticket_no: task.project_ticket_no, project_id: null,
-        }
         agentResponse = await callClaudeDirectly(reviewTask, prompt)
+      } else if (!gatewayAvailable && hermesInstalled) {
+        // Hermes-native review fallback when no OpenClaw gateway is available
+        agentResponse = await callHermesDirectly(reviewTask, prompt, null)
       } else {
+        if (!gatewayAvailable) {
+          throw new Error('No OpenClaw gateway is available, and neither ANTHROPIC_API_KEY nor Hermes runtime is configured for Aegis review dispatch.')
+        }
         // Resolve the gateway agent ID from config, falling back to assigned_to or default
         const reviewAgent = resolveGatewayAgentIdForReview(task)
 
@@ -668,6 +818,7 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
 
   const tasks = db.prepare(`
     SELECT t.*, a.name as agent_name, a.id as agent_id, a.config as agent_config,
+           a.runtime_type as agent_runtime_type, a.session_key as agent_session_key,
            p.ticket_prefix, t.project_ticket_no
     FROM tasks t
     JOIN agents a ON a.name = t.assigned_to AND a.workspace_id = t.workspace_id
@@ -736,14 +887,33 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
       const targetSession: string | null = typeof taskMeta?.target_session === 'string' && taskMeta.target_session
         ? taskMeta.target_session
         : null
+      const resumeSession = targetSession || task.agent_session_key || null
 
       let agentResponse: AgentResponseParsed
-      const useDirectApi = !isGatewayAvailable() && getAnthropicApiKey()
+      const gatewayAvailable = isGatewayAvailable()
+      const anthropicApiKey = getAnthropicApiKey()
+      const hermesInstalled = isHermesInstalled()
+      const dispatchMode = resolveDispatchMode({
+        runtimeType: task.agent_runtime_type,
+        defaultRuntime: getDefaultDispatchRuntime(),
+        gatewayAvailable,
+        anthropicApiKeyAvailable: !!anthropicApiKey,
+        hermesInstalled,
+        targetSession,
+      })
 
-      if (useDirectApi && !targetSession) {
+      if (dispatchMode.mode === 'hermes') {
+        if (dispatchMode.reason) {
+          throw new Error(dispatchMode.reason)
+        }
+        agentResponse = await callHermesDirectly(task, prompt, resumeSession)
+      } else if (dispatchMode.mode === 'direct_api') {
         // Direct Claude API dispatch — no gateway needed
         agentResponse = await callClaudeDirectly(task, prompt)
-      } else if (targetSession) {
+      } else if (dispatchMode.mode === 'target_session') {
+        if (!gatewayAvailable && targetSession) {
+          throw new Error('Mission Control cannot send to a targeted session without an OpenClaw gateway. Hermes session dispatch is not implemented yet.')
+        }
         // Dispatch to a specific existing session via chat.send
         logger.info({ taskId: task.id, targetSession, agent: task.agent_name }, 'Dispatching task to targeted session')
         const sendResult = await callOpenClawGateway<any>(
@@ -766,6 +936,9 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
           sessionId: sendResult?.runId || targetSession,
         }
       } else {
+        if (!gatewayAvailable && !anthropicApiKey && !targetSession) {
+          throw new Error('No OpenClaw gateway is available, and ANTHROPIC_API_KEY is not configured for direct dispatch. Mission Control task dispatch is not yet wired to Hermes runtime execution.')
+        }
         // Step 1: Invoke via gateway (new session)
         const gatewayAgentId = resolveGatewayAgentId(task)
         const dispatchModel = classifyTaskModel(task)
@@ -795,7 +968,7 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
         if (!agentResponse.sessionId && finalPayload?.result?.meta?.agentMeta?.sessionId) {
           agentResponse.sessionId = finalPayload.result.meta.agentMeta.sessionId
         }
-      } // end else (new session dispatch)
+      } // end dispatch mode
 
       if (!agentResponse.text) {
         throw new Error('Agent returned empty response')

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import path from 'node:path'
 import { config } from './config'
 
 interface CommandOptions {
@@ -97,5 +98,28 @@ export function runClawdbot(args: string[], options: CommandOptions = {}) {
   return runCommand(config.clawdbotBin, args, {
     ...options,
     cwd: options.cwd || config.openclawStateDir || process.cwd()
+  })
+}
+
+export function runHermes(
+  args: string[],
+  options: CommandOptions & { hermesHome?: string } = {}
+) {
+  const hermesHome = options.hermesHome?.trim()
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...options.env,
+  }
+  if (hermesHome) {
+    env.HERMES_HOME = hermesHome
+  }
+
+  const hermesBin = process.env.HERMES_BIN || path.join(config.homeDir, '.local', 'bin', 'hermes')
+  const cwd = options.cwd || hermesHome || config.homeDir || process.cwd()
+
+  return runCommand(hermesBin, args, {
+    ...options,
+    env,
+    cwd,
   })
 }

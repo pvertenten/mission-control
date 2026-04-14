@@ -36,6 +36,13 @@ const settingDefinitions: Record<string, { category: string; description: string
     default: '',
   },
 
+  // Dispatch
+  'dispatch.default_runtime': {
+    category: 'dispatch',
+    description: 'Default runtime preference for agents without explicit runtime_type (auto, hermes, openclaw).',
+    default: 'auto',
+  },
+
   // General
   'general.site_name': { category: 'general', description: 'Mission Control display name', default: 'Mission Control' },
   'general.auto_cleanup': { category: 'general', description: 'Enable automatic data cleanup', default: 'false' },
