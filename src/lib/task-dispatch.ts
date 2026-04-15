@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { getDatabase, db_helpers } from './db'
-import { runHermes, runOpenClaw } from './command'
+import { runHermes, runOpenClaw, spawnHermesDetached } from './command'
 import { callOpenClawGateway } from './openclaw-gateway'
 import { eventBus } from './event-bus'
 import { logger } from './logger'
@@ -144,7 +144,29 @@ function buildTaskPrompt(task: DispatchableTask, rejectionFeedback?: string | nu
     lines.push('', '## Previous Review Feedback', rejectionFeedback, '', 'Please address this feedback in your response.')
   }
 
-  lines.push('', 'Complete this task and provide your response. Be concise and actionable.')
+  lines.push(
+    '',
+    '## Reporting',
+    `Task ID: ${task.id}`,
+    '',
+    'You MUST report your progress and outcome using Mission Control MCP tools:',
+    '',
+    '1. **Progress updates**: Use mc_add_comment(id, content) periodically to post progress on the task.',
+    '   Example: mc_add_comment(id=' + task.id + ', content="Cloned repo, analyzing test coverage...")',
+    '',
+    '2. **On success**: Update the task status to review:',
+    '   mc_update_task(id=' + task.id + ', status="review")',
+    '   Then add a final comment that includes:',
+    '   - Summary of what you did',
+    '   - Build output (success confirmation)',
+    '   - Test output (which tests ran, all passing)',
+    '',
+    '3. **On failure**: Update the task status to failed:',
+    '   mc_update_task(id=' + task.id + ', status="failed")',
+    '   Then add a comment explaining what went wrong.',
+    '',
+    'Complete this task. Be concise and actionable.',
+  )
   return lines.join('\n')
 }
 
@@ -273,11 +295,17 @@ export function resolveDispatchMode(params: {
   return { mode: 'gateway' }
 }
 
-async function callHermesDirectly(
+/**
+ * Spawn hermes as a detached background process (fire-and-forget).
+ * The agent self-reports progress via MC MCP tools (mc_add_comment,
+ * mc_update_task). MC monitors via task status and heartbeats — no
+ * timeout needed.
+ */
+function dispatchHermesAsync(
   task: DispatchableTask,
   prompt: string,
   resumeSession?: string | null,
-): Promise<AgentResponseParsed> {
+): { pid: number } {
   const spec = buildHermesDispatchSpec({
     agentName: task.agent_name,
     prompt,
@@ -291,15 +319,9 @@ async function callHermesDirectly(
     ? spec.hermesHome
     : path.join(config.homeDir, '.hermes')
 
-  logger.info({ taskId: task.id, agent: task.agent_name, resumeSession, hermesHome }, 'Dispatching task via Hermes CLI')
+  logger.info({ taskId: task.id, agent: task.agent_name, resumeSession, hermesHome }, 'Dispatching task via Hermes CLI (async/detached)')
 
-  const result = await runHermes(spec.args, {
-    timeoutMs: 125_000,
-    hermesHome,
-    cwd: hermesHome,
-  })
-
-  return parseHermesChatOutput(result.stdout)
+  return spawnHermesDetached(spec.args, { hermesHome, cwd: hermesHome })
 }
 
 // ---------------------------------------------------------------------------
@@ -591,7 +613,8 @@ export async function runAegisReviews(): Promise<{ ok: boolean; message: string 
       const reviewTask: DispatchableTask = {
         id: task.id, title: task.title, description: task.description,
         status: 'quality_review', priority: 'high', assigned_to: 'aegis',
-        workspace_id: task.workspace_id, agent_name: 'aegis', agent_id: 0,
+        workspace_id: task.workspace_id, agent_name: 'aegis',
+        agent_id: (db.prepare("SELECT id FROM agents WHERE name = 'aegis' AND workspace_id = ? LIMIT 1").get(task.workspace_id) as { id: number } | undefined)?.id ?? 0,
         agent_config: null, agent_runtime_type: hermesInstalled ? 'hermes' : null, agent_session_key: null,
         ticket_prefix: task.ticket_prefix,
         project_ticket_no: task.project_ticket_no, project_id: null,
@@ -601,8 +624,19 @@ export async function runAegisReviews(): Promise<{ ok: boolean; message: string 
         // Direct Claude API review — no gateway needed
         agentResponse = await callClaudeDirectly(reviewTask, prompt)
       } else if (!gatewayAvailable && hermesInstalled) {
-        // Hermes-native review fallback when no OpenClaw gateway is available
-        agentResponse = await callHermesDirectly(reviewTask, prompt, null)
+        // Hermes-native review fallback — synchronous, reviews are short
+        const spec = buildHermesDispatchSpec({
+          agentName: reviewTask.agent_name,
+          prompt,
+          homeDir: config.homeDir,
+          hermesBin: process.env.HERMES_BIN || path.join(config.homeDir, '.local', 'bin', 'hermes'),
+          maxTurns: 30,
+        })
+        const hermesHome = existsSync(spec.hermesHome)
+          ? spec.hermesHome
+          : path.join(config.homeDir, '.hermes')
+        const result = await runHermes(spec.args, { timeoutMs: 5 * 60 * 1000, hermesHome, cwd: hermesHome })
+        agentResponse = parseHermesChatOutput(result.stdout)
       } else {
         if (!gatewayAvailable) {
           throw new Error('No OpenClaw gateway is available, and neither ANTHROPIC_API_KEY nor Hermes runtime is configured for Aegis review dispatch.')
@@ -850,6 +884,11 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
     db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
       .run('in_progress', now, task.id)
 
+    // Mark agent as busy + refresh last_seen so heartbeat checker
+    // doesn't mark it offline while the task is running
+    db.prepare('UPDATE agents SET status = ?, last_seen = ?, updated_at = ? WHERE id = ?')
+      .run('busy', now, now, task.agent_id)
+
     eventBus.broadcast('task.status_changed', {
       id: task.id,
       status: 'in_progress',
@@ -906,7 +945,38 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
         if (dispatchMode.reason) {
           throw new Error(dispatchMode.reason)
         }
-        agentResponse = await callHermesDirectly(task, prompt, resumeSession)
+        // Fire-and-forget: spawn hermes detached, agent self-reports via MCP tools
+        const { pid } = dispatchHermesAsync(task, prompt, resumeSession)
+
+        // Store PID in task metadata for monitoring
+        const existingMeta2 = (() => {
+          try {
+            const row = db.prepare('SELECT metadata FROM tasks WHERE id = ?').get(task.id) as { metadata: string } | undefined
+            return row?.metadata ? JSON.parse(row.metadata) : {}
+          } catch { return {} }
+        })()
+        existingMeta2.hermes_pid = pid
+        existingMeta2.dispatched_at = new Date().toISOString()
+        db.prepare('UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(existingMeta2), Math.floor(Date.now() / 1000), task.id)
+
+        db_helpers.logActivity(
+          'task_dispatched',
+          'task',
+          task.id,
+          'scheduler',
+          `Task dispatched to Hermes agent "${task.agent_name}" (PID ${pid}) — agent will self-report progress`,
+          { agent: task.agent_name, pid, mode: 'async' },
+          task.workspace_id
+        )
+
+        // Return agent to idle — the detached hermes process manages its own lifecycle
+        db.prepare('UPDATE agents SET status = ?, last_seen = ?, updated_at = ? WHERE id = ?')
+          .run('idle', Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000), task.agent_id)
+
+        results.push({ id: task.id, success: true })
+        logger.info({ taskId: task.id, agent: task.agent_name, pid }, 'Task dispatched (async/detached)')
+        continue // skip the synchronous response handling below
       } else if (dispatchMode.mode === 'direct_api') {
         // Direct Claude API dispatch — no gateway needed
         agentResponse = await callClaudeDirectly(task, prompt)
@@ -1031,6 +1101,10 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
         task.workspace_id
       )
 
+      // Return agent to idle after successful dispatch
+      db.prepare('UPDATE agents SET status = ?, last_seen = ?, updated_at = ? WHERE id = ?')
+        .run('idle', Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000), task.agent_id)
+
       results.push({ id: task.id, success: true })
       logger.info({ taskId: task.id, agent: task.agent_name }, 'Task dispatched and completed')
     } catch (err: any) {
@@ -1079,6 +1153,10 @@ export async function dispatchAssignedTasks(): Promise<{ ok: boolean; message: s
         { error: errorMsg.substring(0, 1000) },
         task.workspace_id
       )
+
+      // Return agent to idle after failed dispatch
+      db.prepare('UPDATE agents SET status = ?, last_seen = ?, updated_at = ? WHERE id = ?')
+        .run('idle', Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000), task.agent_id)
 
       results.push({ id: task.id, success: false, error: errorMsg.substring(0, 100) })
     }
@@ -1151,6 +1229,29 @@ function scoreAgentForTask(
  */
 export async function autoRouteInboxTasks(): Promise<{ ok: boolean; message: string }> {
   const db = getDatabase()
+  const now = Math.floor(Date.now() / 1000)
+
+  // Promote inbox tasks that already have an assignee straight to 'assigned'.
+  // This handles tasks created by external feeds (cron scripts, API) or
+  // requeued by the stale-task checker that set assigned_to but left status='inbox'.
+  const preAssigned = db.prepare(`
+    SELECT id, title, assigned_to, workspace_id
+    FROM tasks
+    WHERE status = 'inbox' AND assigned_to IS NOT NULL
+    LIMIT 10
+  `).all() as Array<{ id: number; title: string; assigned_to: string; workspace_id: number }>
+
+  for (const task of preAssigned) {
+    db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
+      .run('assigned', now, task.id)
+
+    db_helpers.logActivity('task_auto_routed', 'task', task.id, 'scheduler',
+      `Promoted pre-assigned inbox task "${task.title}" to assigned (assignee: ${task.assigned_to})`,
+      { agent: task.assigned_to },
+      task.workspace_id)
+
+    eventBus.broadcast('task.status_changed', { id: task.id, status: 'assigned', previous_status: 'inbox', assigned_to: task.assigned_to })
+  }
 
   const inboxTasks = db.prepare(`
     SELECT id, title, description, priority, tags, workspace_id
@@ -1179,7 +1280,6 @@ export async function autoRouteInboxTasks(): Promise<{ ok: boolean; message: str
   }
 
   let routed = 0
-  const now = Math.floor(Date.now() / 1000)
 
   for (const task of inboxTasks) {
     const taskText = `${task.title} ${task.description || ''}`

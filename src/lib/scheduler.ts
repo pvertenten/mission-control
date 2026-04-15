@@ -163,10 +163,11 @@ async function runHeartbeatCheck(): Promise<{ ok: boolean; message: string }> {
     const timeoutMinutes = getSettingNumber('general.agent_timeout_minutes', 10)
     const threshold = now - timeoutMinutes * 60
 
-    // Find agents that are not offline but haven't been seen recently
+    // Find agents that are not offline/busy but haven't been seen recently.
+    // 'busy' agents are actively running a dispatched task — skip them.
     const staleAgents = db.prepare(`
       SELECT id, name, status, last_seen FROM agents
-      WHERE status != 'offline' AND (last_seen IS NULL OR last_seen < ?)
+      WHERE status NOT IN ('offline', 'busy') AND (last_seen IS NULL OR last_seen < ?)
     `).all(threshold) as Array<{ id: number; name: string; status: string; last_seen: number | null }>
 
     if (staleAgents.length === 0) {

@@ -16,6 +16,10 @@ interface CommandResult {
   code: number | null
 }
 
+export interface FireAndForgetResult {
+  pid: number
+}
+
 export function runCommand(
   command: string,
   args: string[],
@@ -122,4 +126,33 @@ export function runHermes(
     env,
     cwd,
   })
+}
+
+/** Spawn hermes as a detached background process. Returns immediately with the PID. */
+export function spawnHermesDetached(
+  args: string[],
+  options: { hermesHome?: string; cwd?: string; env?: NodeJS.ProcessEnv } = {}
+): FireAndForgetResult {
+  const hermesHome = options.hermesHome?.trim()
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...options.env,
+  }
+  if (hermesHome) {
+    env.HERMES_HOME = hermesHome
+  }
+
+  const hermesBin = process.env.HERMES_BIN || path.join(config.homeDir, '.local', 'bin', 'hermes')
+  const cwd = options.cwd || hermesHome || config.homeDir || process.cwd()
+
+  const child = spawn(hermesBin, args, {
+    cwd,
+    env,
+    shell: false,
+    detached: true,
+    stdio: 'ignore',
+  })
+
+  child.unref()
+  return { pid: child.pid! }
 }
